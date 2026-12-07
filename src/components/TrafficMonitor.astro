@@ -1,0 +1,691 @@
+<section class="traffic-monitor" id="traffic-monitor">
+
+  <div class="monitor-header">
+    <span>LIVE TRAFFIC MONITOR</span>
+
+    <div class="monitor-status" id="traffic-status">
+      <span class="status-dot"></span>
+      <span id="traffic-status-text">CONNECTING</span>
+    </div>
+  </div>
+
+  <div class="monitor-stats">
+
+    <div class="stat">
+      <strong id="traffic-total">------</strong>
+      <span>VISITAS TOTALES</span>
+    </div>
+
+    <div class="stat">
+      <strong id="traffic-today">------</strong>
+      <span>VISITAS HOY</span>
+    </div>
+
+    <div class="stat">
+      <strong id="traffic-online">------</strong>
+      <span>EN LÍNEA</span>
+    </div>
+
+  </div>
+
+  <div class="monitor-chart">
+
+    <div
+      class="chart-bars"
+      id="traffic-chart"
+      aria-label="Actividad de visitas por hora"
+    ></div>
+
+    <div class="chart-labels">
+      <span>-24 h</span>
+      <span>-12 h</span>
+      <span>Ahora</span>
+    </div>
+
+  </div>
+
+  <div class="monitor-footer">
+    <span>ACTIVIDAD DE LAS ÚLTIMAS 24 HORAS</span>
+
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      aria-hidden="true"
+    >
+      <path d="M2 12h5l3-8 4 16 3-8h5" />
+    </svg>
+  </div>
+  <!-- Contenedor del widget invisible de Turnstile -->
+  <div id="traffic-turnstile"></div>
+  <p class="traffic-privacy">
+    Estadísticas de navegación mediante identificadores
+    de sesión y registros temporales de actividad.
+    Este sitio utiliza Cloudflare Turnstile para prevenir
+    el abuso automatizado.
+    Consulta su
+    <a
+      href="https://www.cloudflare.com/turnstile-privacy-policy/"
+      target="_blank"
+      rel="noopener noreferrer"
+    >aviso de privacidad</a>.
+  </p>
+</section>
+
+
+<script>
+  interface TrafficStats {
+    total: number;
+    today: number;
+    online: number;
+    activity: {
+      timestamp: number;
+      visits: number;
+    }[];
+  }
+
+  interface TurnstileAPI {
+    render(
+      container: string,
+      options: Record<string, unknown>
+    ): string;
+
+    execute(widgetId: string): void;
+    remove(widgetId: string): void;
+  }
+
+  const SESSION_KEY = "portfolio_traffic_token";
+  const HEARTBEAT_INTERVAL = 30000;
+
+  let sessionToken = sessionStorage.getItem(SESSION_KEY);
+  let updating = false;
+
+  let turnstilePromise: Promise<TurnstileAPI> | null = null;
+
+
+  // ==========================================
+  // CARGA DE CLOUDFLARE TURNSTILE
+  // ==========================================
+
+  function loadTurnstile(): Promise<TurnstileAPI> {
+
+    const browser = window as Window & {
+      turnstile?: TurnstileAPI;
+    };
+
+    if (browser.turnstile) {
+      return Promise.resolve(browser.turnstile);
+    }
+
+    if (turnstilePromise) {
+      return turnstilePromise;
+    }
+
+    turnstilePromise = new Promise((resolve, reject) => {
+
+      const script = document.createElement("script");
+
+      script.src =
+        "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+      script.async = true;
+
+      const timeout = window.setTimeout(() => {
+        script.remove();
+        reject(new Error("Turnstile loading timeout"));
+      }, 15000);
+
+      script.onload = () => {
+
+        clearTimeout(timeout);
+
+        if (browser.turnstile) {
+          resolve(browser.turnstile);
+        } else {
+          script.remove();
+          reject(new Error("Turnstile unavailable"));
+        }
+
+      };
+
+      script.onerror = () => {
+        clearTimeout(timeout);
+        script.remove();
+        reject(new Error("Turnstile loading failed"));
+      };
+
+      document.head.appendChild(script);
+
+    });
+
+    turnstilePromise = turnstilePromise.catch(error => {
+      turnstilePromise = null;
+      throw error;
+    });
+
+    return turnstilePromise;
+  }
+
+
+  // ==========================================
+  // VERIFICACIÓN DEL VISITANTE
+  // ==========================================
+
+  async function getTurnstileToken(): Promise<string> {
+
+    // Obtener la clave pública desde nuestro backend.
+    const response = await fetch(
+      "/api/traffic/config",
+      { cache: "no-store" }
+    );
+
+    if (!response.ok) {
+      throw new Error("Configuration request failed");
+    }
+
+    const config = await response.json();
+
+    const turnstile = await loadTurnstile();
+
+    return new Promise((resolve, reject) => {
+
+      let widgetId: string | null = null;
+      let finished = false;
+
+      function finish(error: Error | null, token?: string) {
+
+        if (finished) return;
+
+        finished = true;
+        clearTimeout(timeout);
+
+        if (widgetId !== null) {
+          turnstile.remove(widgetId);
+        }
+
+        if (error) {
+          reject(error);
+        } else {
+          resolve(token!);
+        }
+
+      }
+
+      const timeout = window.setTimeout(() => {
+        finish(new Error("Turnstile verification timeout"));
+      }, 30000);
+
+      try {
+
+        widgetId = turnstile.render(
+          "#traffic-turnstile",
+          {
+            sitekey: config.turnstile_site_key,
+            action: "traffic_session",
+            execution: "execute",
+            retry: "never",
+
+            callback: (token: string) => {
+              finish(null, token);
+            },
+
+            "error-callback": () => {
+              finish(new Error("Turnstile verification failed"));
+            },
+
+            "expired-callback": () => {
+              finish(new Error("Turnstile token expired"));
+            },
+
+            "timeout-callback": () => {
+              finish(new Error("Turnstile challenge timeout"));
+            }
+          }
+        );
+
+        turnstile.execute(widgetId);
+
+      } catch (error) {
+
+        finish(
+          error instanceof Error
+            ? error
+            : new Error("Turnstile execution failed")
+        );
+
+      }
+
+    });
+
+  }
+
+
+  // ==========================================
+  // GESTIÓN DE SESIONES
+  // ==========================================
+
+  function clearSession() {
+
+    sessionToken = null;
+    sessionStorage.removeItem(SESSION_KEY);
+
+  }
+
+
+  function hasValidSession(): boolean {
+
+    if (!sessionToken) return false;
+
+    const parts = sessionToken.split(".");
+
+    if (parts.length !== 3) return false;
+
+    const expiration = Number(parts[1]);
+    const now = Math.floor(Date.now() / 1000);
+
+    return Number.isSafeInteger(expiration)
+      && expiration > now + 30;
+
+  }
+
+
+  async function authorizeSession() {
+
+    const token = await getTurnstileToken();
+
+    const response = await fetch(
+      "/api/traffic/session",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ token }),
+        cache: "no-store"
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error("Session authorization failed");
+    }
+
+    const data = await response.json();
+
+    if (typeof data.session_token !== "string") {
+      throw new Error("Invalid session response");
+    }
+
+    sessionToken = data.session_token;
+
+    sessionStorage.setItem(
+      SESSION_KEY,
+      data.session_token
+    );
+
+  }
+
+
+  // ==========================================
+  // REPRESENTACIÓN VISUAL
+  // ==========================================
+
+  function formatCounter(value: number): string {
+    return String(value).padStart(6, "0");
+  }
+
+
+  function setStatus(active: boolean) {
+
+    const status = document.getElementById("traffic-status");
+    const label = document.getElementById("traffic-status-text");
+
+    status?.classList.toggle("active", active);
+
+    if (label) {
+      label.textContent = active ? "ACTIVE" : "OFFLINE";
+    }
+
+  }
+
+
+  function renderStats(data: TrafficStats) {
+
+    const counters = {
+      "traffic-total": data.total,
+      "traffic-today": data.today,
+      "traffic-online": data.online
+    };
+
+    for (const [id, value] of Object.entries(counters)) {
+
+      const element = document.getElementById(id);
+
+      if (element) {
+        element.textContent = formatCounter(value);
+      }
+
+    }
+
+    const chart = document.getElementById("traffic-chart");
+
+    if (!chart) return;
+
+    chart.replaceChildren();
+
+    const maximum = Math.max(
+      1,
+      ...data.activity.map(item => item.visits)
+    );
+
+    for (const item of data.activity) {
+
+      const bar = document.createElement("div");
+
+      const height = Math.max(
+        3,
+        (item.visits / maximum) * 100
+      );
+
+      bar.className = "chart-bar";
+      bar.style.height = `${height}%`;
+
+      bar.style.opacity = item.visits === 0
+        ? "0.15"
+        : "0.85";
+
+      const hour = new Date(
+        item.timestamp * 1000
+      ).toLocaleString("es-CL", {
+        timeZone: "America/Santiago",
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+
+      bar.title = `${hour}: ${item.visits} visitas`;
+
+      chart.appendChild(bar);
+
+    }
+
+  }
+
+
+  // ==========================================
+  // COMUNICACIÓN CON NUESTRA API
+  // ==========================================
+
+  async function sendHeartbeat(): Promise<Response> {
+
+    return fetch(
+      "/api/traffic/heartbeat",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionToken}`
+        },
+        cache: "no-store"
+      }
+    );
+
+  }
+
+
+  async function updateTraffic() {
+
+    // Evitar solicitudes cuando la pestaña está oculta
+    // o cuando existe una actualización en curso.
+    if (document.hidden || updating) return;
+
+    updating = true;
+
+    try {
+
+      // Autorizar una sesión si no existe o ha expirado.
+      if (!hasValidSession()) {
+
+        clearSession();
+        await authorizeSession();
+
+      }
+
+      let heartbeat = await sendHeartbeat();
+
+      // Recuperar una sesión rechazada por el servidor.
+      if (heartbeat.status === 401) {
+
+        clearSession();
+        await authorizeSession();
+
+        heartbeat = await sendHeartbeat();
+
+      }
+
+      if (!heartbeat.ok) {
+        throw new Error("Heartbeat failed");
+      }
+
+      const response = await fetch(
+        "/api/traffic/stats",
+        { cache: "no-store" }
+      );
+
+      if (!response.ok) {
+        throw new Error("Stats request failed");
+      }
+
+      const data: TrafficStats = await response.json();
+
+      renderStats(data);
+      setStatus(true);
+
+    } catch (error) {
+
+      console.error("Traffic monitor:", error);
+      setStatus(false);
+
+    } finally {
+
+      updating = false;
+
+    }
+
+  }
+
+
+  // ==========================================
+  // INICIALIZACIÓN
+  // ==========================================
+
+  updateTraffic();
+
+  setInterval(
+    updateTraffic,
+    HEARTBEAT_INTERVAL
+  );
+
+  document.addEventListener("visibilitychange", () => {
+
+    if (!document.hidden) {
+      updateTraffic();
+    }
+
+  });
+
+</script>
+
+
+<style>
+  .traffic-privacy {
+    margin: 16px 0 0;
+    color: #8195ad;
+    font-size: 10px;
+    line-height: 1.6;
+    text-align: center;
+  }
+
+  .traffic-privacy a {
+    color: #8195ad;
+    text-decoration: underline;
+  }
+
+  .traffic-privacy a:hover {
+    color: #19e6be;
+  }
+  .traffic-monitor {
+    width: 100%;
+    max-width: 680px;
+    margin: 40px auto;
+    padding: 24px;
+    box-sizing: border-box;
+    background: #080f1d;
+    border: 1px solid #293c52;
+    border-radius: 12px;
+    font-family: inherit;
+  }
+
+  .monitor-header,
+  .monitor-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    color: #8195ad;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 1.2px;
+  }
+
+  .monitor-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: #8195ad;
+  }
+
+  .monitor-status.active {
+    color: #19e6be;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .active .status-dot {
+    box-shadow: 0 0 10px #19e6be;
+    animation: status-pulse 2s infinite;
+  }
+
+  .monitor-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin: 30px 0;
+  }
+
+  .stat {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .stat strong {
+    color: #19e6be;
+    font-family: "Consolas", monospace;
+    font-size: clamp(18px, 4vw, 32px);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 0 18px #19e6be30;
+  }
+
+  .stat span {
+    color: #8195ad;
+    font-size: 9px;
+    letter-spacing: 1px;
+    text-align: center;
+  }
+
+  .monitor-chart {
+    border-top: 1px solid #293c52;
+    padding-top: 20px;
+  }
+
+  .chart-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 5px;
+    height: 80px;
+  }
+
+  .chart-bars :global(.chart-bar) {
+    flex: 1;
+    min-width: 0;
+    background: #19e6be;
+    border-radius: 3px 3px 0 0;
+    transition: height 0.4s ease;
+  }
+
+  .chart-bars :global(.chart-bar:hover) {
+    background: #00d4ff;
+    box-shadow: 0 0 10px #00d4ff50;
+  }
+
+  .chart-labels {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 8px;
+    color: #8195ad;
+    font-size: 10px;
+  }
+
+  .monitor-footer {
+    margin-top: 20px;
+  }
+
+  .monitor-footer svg {
+    color: #19e6be;
+    flex-shrink: 0;
+  }
+
+  @keyframes status-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  @media (max-width: 480px) {
+    .traffic-monitor {
+      padding: 16px;
+    }
+
+    .monitor-stats {
+      gap: 6px;
+    }
+
+    .stat span {
+      font-size: 8px;
+      letter-spacing: 0;
+    }
+
+    .chart-bars {
+      gap: 3px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .active .status-dot {
+      animation: none;
+    }
+
+    .chart-bars :global(.chart-bar) {
+      transition: none;
+    }
+  }
+</style>
