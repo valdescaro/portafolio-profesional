@@ -59,8 +59,11 @@
       <path d="M2 12h5l3-8 4 16 3-8h5" />
     </svg>
   </div>
+  <!-- Contenedor del widget invisible de Turnstile -->
+  <div id="traffic-turnstile"></div>
 
 </section>
+
 
 <script>
   interface TrafficStats {
@@ -73,20 +76,258 @@
     }[];
   }
 
-  const SESSION_KEY = "portfolio_traffic_session";
+  interface TurnstileAPI {
+    render(
+      container: string,
+      options: Record<string, unknown>
+    ): string;
 
-  let sessionId = sessionStorage.getItem(SESSION_KEY);
-
-  if (!sessionId) {
-    sessionId = crypto.randomUUID();
-    sessionStorage.setItem(SESSION_KEY, sessionId);
+    execute(widgetId: string): void;
+    remove(widgetId: string): void;
   }
+
+  const SESSION_KEY = "portfolio_traffic_token";
+  const HEARTBEAT_INTERVAL = 30000;
+
+  let sessionToken = sessionStorage.getItem(SESSION_KEY);
+  let updating = false;
+
+  let turnstilePromise: Promise<TurnstileAPI> | null = null;
+
+
+  // ==========================================
+  // CARGA DE CLOUDFLARE TURNSTILE
+  // ==========================================
+
+  function loadTurnstile(): Promise<TurnstileAPI> {
+
+    const browser = window as Window & {
+      turnstile?: TurnstileAPI;
+    };
+
+    if (browser.turnstile) {
+      return Promise.resolve(browser.turnstile);
+    }
+
+    if (turnstilePromise) {
+      return turnstilePromise;
+    }
+
+    turnstilePromise = new Promise((resolve, reject) => {
+
+      const script = document.createElement("script");
+
+      script.src =
+        "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+      script.async = true;
+
+      const timeout = window.setTimeout(() => {
+        script.remove();
+        reject(new Error("Turnstile loading timeout"));
+      }, 15000);
+
+      script.onload = () => {
+
+        clearTimeout(timeout);
+
+        if (browser.turnstile) {
+          resolve(browser.turnstile);
+        } else {
+          script.remove();
+          reject(new Error("Turnstile unavailable"));
+        }
+
+      };
+
+      script.onerror = () => {
+        clearTimeout(timeout);
+        script.remove();
+        reject(new Error("Turnstile loading failed"));
+      };
+
+      document.head.appendChild(script);
+
+    });
+
+    turnstilePromise = turnstilePromise.catch(error => {
+      turnstilePromise = null;
+      throw error;
+    });
+
+    return turnstilePromise;
+  }
+
+
+  // ==========================================
+  // VERIFICACIÓN DEL VISITANTE
+  // ==========================================
+
+  async function getTurnstileToken(): Promise<string> {
+
+    // Obtener la clave pública desde nuestro backend.
+    const response = await fetch(
+      "/api/traffic/config",
+      { cache: "no-store" }
+    );
+
+    if (!response.ok) {
+      throw new Error("Configuration request failed");
+    }
+
+    const config = await response.json();
+
+    const turnstile = await loadTurnstile();
+
+    return new Promise((resolve, reject) => {
+
+      let widgetId: string | null = null;
+      let finished = false;
+
+      function finish(error: Error | null, token?: string) {
+
+        if (finished) return;
+
+        finished = true;
+        clearTimeout(timeout);
+
+        if (widgetId !== null) {
+          turnstile.remove(widgetId);
+        }
+
+        if (error) {
+          reject(error);
+        } else {
+          resolve(token!);
+        }
+
+      }
+
+      const timeout = window.setTimeout(() => {
+        finish(new Error("Turnstile verification timeout"));
+      }, 30000);
+
+      try {
+
+        widgetId = turnstile.render(
+          "#traffic-turnstile",
+          {
+            sitekey: config.turnstile_site_key,
+            action: "traffic_session",
+            execution: "execute",
+            retry: "never",
+
+            callback: (token: string) => {
+              finish(null, token);
+            },
+
+            "error-callback": () => {
+              finish(new Error("Turnstile verification failed"));
+            },
+
+            "expired-callback": () => {
+              finish(new Error("Turnstile token expired"));
+            },
+
+            "timeout-callback": () => {
+              finish(new Error("Turnstile challenge timeout"));
+            }
+          }
+        );
+
+        turnstile.execute(widgetId);
+
+      } catch (error) {
+
+        finish(
+          error instanceof Error
+            ? error
+            : new Error("Turnstile execution failed")
+        );
+
+      }
+
+    });
+
+  }
+
+
+  // ==========================================
+  // GESTIÓN DE SESIONES
+  // ==========================================
+
+  function clearSession() {
+
+    sessionToken = null;
+    sessionStorage.removeItem(SESSION_KEY);
+
+  }
+
+
+  function hasValidSession(): boolean {
+
+    if (!sessionToken) return false;
+
+    const parts = sessionToken.split(".");
+
+    if (parts.length !== 3) return false;
+
+    const expiration = Number(parts[1]);
+    const now = Math.floor(Date.now() / 1000);
+
+    return Number.isSafeInteger(expiration)
+      && expiration > now + 30;
+
+  }
+
+
+  async function authorizeSession() {
+
+    const token = await getTurnstileToken();
+
+    const response = await fetch(
+      "/api/traffic/session",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ token }),
+        cache: "no-store"
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error("Session authorization failed");
+    }
+
+    const data = await response.json();
+
+    if (typeof data.session_token !== "string") {
+      throw new Error("Invalid session response");
+    }
+
+    sessionToken = data.session_token;
+
+    sessionStorage.setItem(
+      SESSION_KEY,
+      data.session_token
+    );
+
+  }
+
+
+  // ==========================================
+  // REPRESENTACIÓN VISUAL
+  // ==========================================
 
   function formatCounter(value: number): string {
     return String(value).padStart(6, "0");
   }
 
+
   function setStatus(active: boolean) {
+
     const status = document.getElementById("traffic-status");
     const label = document.getElementById("traffic-status-text");
 
@@ -95,9 +336,12 @@
     if (label) {
       label.textContent = active ? "ACTIVE" : "OFFLINE";
     }
+
   }
 
+
   function renderStats(data: TrafficStats) {
+
     const counters = {
       "traffic-total": data.total,
       "traffic-today": data.today,
@@ -105,11 +349,13 @@
     };
 
     for (const [id, value] of Object.entries(counters)) {
+
       const element = document.getElementById(id);
 
       if (element) {
         element.textContent = formatCounter(value);
       }
+
     }
 
     const chart = document.getElementById("traffic-chart");
@@ -124,6 +370,7 @@
     );
 
     for (const item of data.activity) {
+
       const bar = document.createElement("div");
 
       const height = Math.max(
@@ -151,25 +398,61 @@
       bar.title = `${hour}: ${item.visits} visitas`;
 
       chart.appendChild(bar);
+
     }
+
   }
 
+
+  // ==========================================
+  // COMUNICACIÓN CON NUESTRA API
+  // ==========================================
+
+  async function sendHeartbeat(): Promise<Response> {
+
+    return fetch(
+      "/api/traffic/heartbeat",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sessionToken}`
+        },
+        cache: "no-store"
+      }
+    );
+
+  }
+
+
   async function updateTraffic() {
-    if (document.hidden) return;
+
+    // Evitar solicitudes cuando la pestaña está oculta
+    // o cuando existe una actualización en curso.
+    if (document.hidden || updating) return;
+
+    updating = true;
 
     try {
-      const heartbeat = await fetch(
-        "/api/traffic/heartbeat",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            session_id: sessionId
-          })
-        }
-      );
+
+      // Autorizar una sesión si no existe o ha expirado.
+      if (!hasValidSession()) {
+
+        clearSession();
+        await authorizeSession();
+
+      }
+
+      let heartbeat = await sendHeartbeat();
+
+      // Recuperar una sesión rechazada por el servidor.
+      if (heartbeat.status === 401) {
+
+        clearSession();
+        await authorizeSession();
+
+        heartbeat = await sendHeartbeat();
+
+      }
 
       if (!heartbeat.ok) {
         throw new Error("Heartbeat failed");
@@ -190,21 +473,40 @@
       setStatus(true);
 
     } catch (error) {
+
       console.error("Traffic monitor:", error);
       setStatus(false);
+
+    } finally {
+
+      updating = false;
+
     }
+
   }
+
+
+  // ==========================================
+  // INICIALIZACIÓN
+  // ==========================================
 
   updateTraffic();
 
-  setInterval(updateTraffic, 30000);
+  setInterval(
+    updateTraffic,
+    HEARTBEAT_INTERVAL
+  );
 
   document.addEventListener("visibilitychange", () => {
+
     if (!document.hidden) {
       updateTraffic();
     }
+
   });
+
 </script>
+
 
 <style>
   .traffic-monitor {
