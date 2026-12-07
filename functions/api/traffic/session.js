@@ -64,7 +64,8 @@ export async function onRequestPost({ request, env }) {
         // Verificar el token con Cloudflare.
         const valid = await verifyTurnstile(
             token,
-            env.TURNSTILE_SECRET_KEY
+            env,
+            request
         );
 
         // Rechazar visitantes no autorizados.
