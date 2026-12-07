@@ -61,7 +61,18 @@
   </div>
   <!-- Contenedor del widget invisible de Turnstile -->
   <div id="traffic-turnstile"></div>
-
+  <p class="traffic-privacy">
+    Estadísticas de navegación mediante identificadores
+    de sesión y registros temporales de actividad.
+    Este sitio utiliza Cloudflare Turnstile para prevenir
+    el abuso automatizado.
+    Consulta su
+    <a
+      href="https://www.cloudflare.com/turnstile-privacy-policy/"
+      target="_blank"
+      rel="noopener noreferrer"
+    >aviso de privacidad</a>.
+  </p>
 </section>
 
 
@@ -509,6 +520,22 @@
 
 
 <style>
+  .traffic-privacy {
+    margin: 16px 0 0;
+    color: #8195ad;
+    font-size: 10px;
+    line-height: 1.6;
+    text-align: center;
+  }
+
+  .traffic-privacy a {
+    color: #8195ad;
+    text-decoration: underline;
+  }
+
+  .traffic-privacy a:hover {
+    color: #19e6be;
+  }
   .traffic-monitor {
     width: 100%;
     max-width: 680px;
