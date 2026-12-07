@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "portafolio-profesional",
+  "compatibility_date": "2026-12-07",
+  "pages_build_output_dir": "./dist",
+  "d1_databases": [
+    {
+      "binding": "portfolio_db",
+      "database_name": "portfolio-db",
+      "database_id": "248ccfc0-dd8f-42fe-99b3-25746ed9516e"
+    }
+  ]
+}
